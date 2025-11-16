@@ -1,0 +1,189 @@
+import java.math.BigDecimal;
+import java.time.Instant;
+import java.util.*;
+import java.util.concurrent.atomic.AtomicInteger;
+
+
+class Product {
+    private final String productId;
+    private final AtomicInteger stockQuantity;
+
+    public Product(String productId, int initialStock) {
+        this.productId = productId;
+        this.stockQuantity = new AtomicInteger(initialStock);
+    }
+
+    public String getProductId() { return productId; }
+    public int getStockQuantity() { return stockQuantity.get(); }
+
+    
+    public synchronized boolean decrementStock(int quantity) {
+        if (stockQuantity.get() >= quantity) {
+            stockQuantity.addAndGet(-quantity);
+            return true;
+        }
+        return false;
+    }
+
+    public synchronized void incrementStock(int quantity) {
+        stockQuantity.addAndGet(quantity);
+    }
+}
+
+
+class OrderItem {
+    final String productId;
+    final int quantity;
+
+    public OrderItem(String productId, int quantity) {
+        this.productId = productId;
+        this.quantity = quantity;
+    }
+}
+
+interface ProductRepository {
+    Product findById(String productId);
+}
+
+class Reservation {
+    final String orderId;
+    final Instant expiresAt;
+
+    public Reservation(String orderId, Instant expiresAt) {
+        this.orderId = orderId;
+        this.expiresAt = expiresAt;
+    }
+}
+
+class ReservationResult {
+    final boolean success;
+    final String message;
+    final Reservation reservation;
+
+    private ReservationResult(boolean success, String message, Reservation reservation) {
+        this.success = success;
+        this.message = message;
+        this.reservation = reservation;
+    }
+
+    static ReservationResult success(Reservation r) { return new ReservationResult(true, "OK", r); }
+    static ReservationResult failure(String msg) { return new ReservationResult(false, msg, null); }
+}
+
+
+class InventoryService {
+    private final ProductRepository productRepo;
+
+    public InventoryService(ProductRepository productRepo) {
+        this.productRepo = productRepo;
+    }
+
+ 
+    public synchronized ReservationResult reserveStock(List<OrderItem> items, String orderId) {
+        for (OrderItem item : items) {
+            Product p = productRepo.findById(item.productId);
+            if (p == null) {
+                return ReservationResult.failure("Product not found: " + item.productId);
+            }
+            if (p.getStockQuantity() < item.quantity) {
+                return ReservationResult.failure("Insufficient stock for " + item.productId);
+            }
+        }
+
+       
+        List<Product> touched = new ArrayList<>();
+        for (OrderItem item : items) {
+            Product p = productRepo.findById(item.productId);
+            if (!p.decrementStock(item.quantity)) {
+                for (int i = 0; i < touched.size(); i++) {
+                    Product tp = touched.get(i);
+                    tp.incrementStock(items.get(i).quantity);
+                }
+                return ReservationResult.failure("Concurrent stock update conflict");
+            }
+            touched.add(p);
+        }
+
+        
+        Reservation r = new Reservation(orderId, Instant.now().plusMinutes(10));
+        return ReservationResult.success(r);
+    }
+}
+
+
+class PaymentDetails {
+    final String cardHolder;
+    public PaymentDetails(String cardHolder) { this.cardHolder = cardHolder; }
+}
+
+class Order {
+    final String orderId;
+    final BigDecimal totalAmount;
+    final PaymentDetails paymentDetails;
+
+    public Order(String orderId, BigDecimal totalAmount, PaymentDetails paymentDetails) {
+        this.orderId = orderId;
+        this.totalAmount = totalAmount;
+        this.paymentDetails = paymentDetails;
+    }
+}
+
+interface IPaymentGateway {
+    PaymentResult authorize(BigDecimal amount, PaymentDetails details);
+}
+
+class PaymentResult {
+    final boolean success;
+    final boolean retryable;
+    final String reference;
+
+    private PaymentResult(boolean success, boolean retryable, String reference) {
+        this.success = success;
+        this.retryable = retryable;
+        this.reference = reference;
+    }
+
+    static PaymentResult success(String ref) { return new PaymentResult(true, false, ref); }
+    static PaymentResult temporaryFailure() { return new PaymentResult(false, true, null); }
+    static PaymentResult permanentFailure() { return new PaymentResult(false, false, null); }
+}
+
+class StripeGateway implements IPaymentGateway {
+    @Override
+    public PaymentResult authorize(BigDecimal amount, PaymentDetails details) {
+        System.out.println("[Stripe] Authorizing " + amount + " for " + details.cardHolder);
+        
+        return PaymentResult.success("stripe_auth_123");
+    }
+}
+
+
+class PaymentService {
+    private final IPaymentGateway gateway;
+    private static final int MAX_RETRIES = 3;
+    private static final long BACKOFF_MS = 200L;
+
+    public PaymentService(IPaymentGateway gateway) {
+        this.gateway = gateway;
+    }
+
+    
+    public PaymentResult processPayment(Order order) {
+        try {
+            return authorizeWithRetry(order, 0);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return PaymentResult.permanentFailure();
+        }
+    }
+
+    private PaymentResult authorizeWithRetry(Order order, int attempt) throws InterruptedException {
+        PaymentResult result = gateway.authorize(order.totalAmount, order.paymentDetails);
+
+        if (!result.success && result.retryable && attempt < MAX_RETRIES) {
+            Thread.sleep((long) (BACKOFF_MS * Math.pow(2, attempt))); // exponential backoff
+            return authorizeWithRetry(order, attempt + 1);
+        }
+        return result;
+    }
+}
